@@ -199,7 +199,7 @@ class FloatingService : Service() {
     private fun googleUi(frame: FrameLayout) {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(4), dp(4), dp(4)) }
         val query = EditText(this).apply {
-            hint = "Cari di Google atau ambil soal dari layar"; singleLine = true
+            hint = "Cari di Google atau ambil soal dari layar"; setSingleLine(true)
             setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt())
         }
         googleQueryInput = query
@@ -227,7 +227,7 @@ class FloatingService : Service() {
 
     private fun browserUi(frame:FrameLayout) {
         val box=column()
-        val address=EditText(this).apply { hint="Masukkan alamat atau kata kunci"; singleLine=true; setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt()); setText("https://www.google.com") }
+        val address=EditText(this).apply { hint="Masukkan alamat atau kata kunci"; setSingleLine(true); setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt()); setText("https://www.google.com") }
         browserAddressInput = address
         val controls=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
         val go=Button(this).apply { text="Buka"; setOnClickListener { val raw=address.text.toString().trim(); if(raw.isNotEmpty()) browserView?.loadUrl(if(raw.contains(".") && !raw.contains(" ")) if(raw.startsWith("http")) raw else "https://$raw" else "https://www.google.com/search?q="+Uri.encode(raw)) } }
