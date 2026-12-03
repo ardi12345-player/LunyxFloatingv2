@@ -28,9 +28,16 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 class FloatingService : Service() {
+    companion object {
+        const val ACTION_QUICK_SHOW = "com.lunyx.floating.ACTION_QUICK_SHOW"
+    }
     private lateinit var wm: WindowManager
-    private var bubble: TextView? = null
+    private var bubble: FrameLayout? = null
+    private var indicatorDot: TextView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
+    private var captureInProgress = false
+    private val idleHandler = android.os.Handler(mainLooper)
+    private val idleRunnable = Runnable { if (panel == null) bubble?.animate()?.alpha(0.22f)?.setDuration(220)?.start() }
     private var panel: View? = null
     private var browserView: WebView? = null
     private var drawingView: DrawCanvasView? = null
@@ -45,6 +52,7 @@ class FloatingService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 ScreenCropActivity.ACTION_OCR_RESULT -> {
+                    captureInProgress = false; updatePrivacyIndicator()
                     val target = intent.getStringExtra(ScreenCropActivity.EXTRA_TARGET) ?: "Google"
                     val text = intent.getStringExtra(ScreenCropActivity.EXTRA_OCR_TEXT).orEmpty()
                     bubble?.visibility = View.VISIBLE
@@ -53,7 +61,11 @@ class FloatingService : Service() {
                         panel?.postDelayed({ applyScreenText(target, text) }, 180L)
                     }
                 }
-                ScreenCropActivity.ACTION_CAPTURE_CANCELLED -> bubble?.visibility = View.VISIBLE
+                ScreenCropActivity.ACTION_CAPTURE_CANCELLED -> {
+                    captureInProgress = false; updatePrivacyIndicator()
+                    bubble?.visibility = View.VISIBLE
+                }
+                ACTION_QUICK_SHOW -> quickShow()
             }
         }
     }
@@ -62,27 +74,48 @@ class FloatingService : Service() {
     private val purple = Color.rgb(124, 92, 255)
     private val bg = Color.rgb(17, 21, 38)
     private val white = Color.WHITE
-    private val tabs = listOf("Google", "AI", "Translate", "Offline", "Tools", "Browser", "Gallery", "OCR", "Draw", "Saved", "Bubble")
+    private val tabs = listOf("Google", "AI", "Translate", "Offline", "Tools", "Browser", "Gallery", "OCR", "Draw", "Saved", "Bubble", "Privasi")
 
     override fun onCreate() {
         super.onCreate()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         createChannel()
-        val notification = if (Build.VERSION.SDK_INT >= 26)
-            Notification.Builder(this, "lunyx_float").setContentTitle("Lunyx Floating aktif").setContentText("Ketuk bubble untuk membuka tools").setSmallIcon(android.R.drawable.ic_menu_view).build()
-        else Notification.Builder(this).setContentTitle("Lunyx Floating aktif").setSmallIcon(android.R.drawable.ic_menu_view).build()
-        startForeground(71, notification)
+        startForeground(71, buildNotification())
         val filter = IntentFilter().apply {
             addAction(ScreenCropActivity.ACTION_OCR_RESULT)
             addAction(ScreenCropActivity.ACTION_CAPTURE_CANCELLED)
+            addAction(ACTION_QUICK_SHOW)
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenResultReceiver, filter, Context.RECEIVER_NOT_EXPORTED) else registerReceiver(screenResultReceiver, filter)
         showBubble()
+        updatePrivacyIndicator()
     }
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel("lunyx_float", "Floating controls", NotificationManager.IMPORTANCE_LOW))
+    }
+
+    // Builds the foreground notification. Respects "Hide Notification Content":
+    // when active, the lock screen shows no preview text (VISIBILITY_SECRET)
+    // and the detail text is replaced with a generic placeholder.
+    private fun buildNotification(): Notification {
+        val restoreIntent = PendingIntent.getBroadcast(
+            this, 0, Intent(ACTION_QUICK_SHOW).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val hideContent = prefs.getBoolean("privacy_hide_notif", false)
+        val builder = Notification.Builder(this, "lunyx_float")
+            .setContentTitle("Lunyx Floating aktif")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentText(if (hideContent) "Ketuk untuk kontrol" else "Ketuk bubble untuk membuka tools")
+            .setVisibility(if (hideContent) Notification.VISIBILITY_SECRET else Notification.VISIBILITY_PUBLIC)
+            .addAction(0, "Tampilkan Lunyx", restoreIntent)
+        return builder.build()
+    }
+
+    private fun refreshNotification() {
+        try { getSystemService(NotificationManager::class.java).notify(71, buildNotification()) } catch (_: Exception) { }
     }
 
     private fun overlayParams(width: Int, height: Int): WindowManager.LayoutParams = WindowManager.LayoutParams(
@@ -97,31 +130,94 @@ class FloatingService : Service() {
         val color = prefs.getInt("bubble_color", purple)
         val size = prefs.getInt("bubble_size", 56).coerceIn(44, 76)
         val alpha = prefs.getInt("bubble_alpha", 100).coerceIn(30, 100)
-        val b = TextView(this).apply {
+        val container = FrameLayout(this)
+        val circle = TextView(this).apply {
             text = prefs.getString("bubble_label", "L") ?: "L"
             textSize = 22f; gravity = Gravity.CENTER; setTextColor(white)
             typeface = Typeface.DEFAULT_BOLD; elevation = dp(8).toFloat(); this.alpha = alpha / 100f
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color); setStroke(dp(2), white) }
         }
+        container.addView(circle, FrameLayout.LayoutParams(dp(size), dp(size)))
+        val dot = TextView(this).apply {
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFF2ECC71.toInt()) }
+        }
+        container.addView(dot, FrameLayout.LayoutParams(dp(12), dp(12), Gravity.TOP or Gravity.END))
+        indicatorDot = dot
         val p = overlayParams(dp(size), dp(size))
-        b.setOnTouchListener(object : View.OnTouchListener {
+        container.setOnTouchListener(object : View.OnTouchListener {
             var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false
+            val lpHandler = android.os.Handler(mainLooper)
+            val longPress = Runnable { if (!moved) quickHide() }
             override fun onTouch(v: View, e: MotionEvent): Boolean {
+                cancelAutoHideFade()
                 when (e.action) {
-                    MotionEvent.ACTION_DOWN -> { sx=e.rawX; sy=e.rawY; ox=p.x; oy=p.y; moved=false; return true }
+                    MotionEvent.ACTION_DOWN -> { sx=e.rawX; sy=e.rawY; ox=p.x; oy=p.y; moved=false; lpHandler.postDelayed(longPress, 550); return true }
                     MotionEvent.ACTION_MOVE -> {
                         val dx=(e.rawX-sx).toInt(); val dy=(e.rawY-sy).toInt()
-                        if (kotlin.math.abs(dx)+kotlin.math.abs(dy)>dp(7)) moved=true
+                        if (kotlin.math.abs(dx)+kotlin.math.abs(dy)>dp(7)) { moved=true; lpHandler.removeCallbacks(longPress) }
                         p.x=ox+dx; p.y=oy+dy
-                        try { wm.updateViewLayout(b,p) } catch (_: Exception) {}
+                        try { wm.updateViewLayout(container,p) } catch (_: Exception) {}
                         return true
                     }
-                    MotionEvent.ACTION_UP -> { if (!moved) { if(panel==null) showPanel() else closePanel() }; return true }
+                    MotionEvent.ACTION_UP -> {
+                        lpHandler.removeCallbacks(longPress)
+                        container.alpha = 1f
+                        if (!moved) { if(panel==null) showPanel() else closePanel() }
+                        scheduleAutoHide()
+                        return true
+                    }
                 }
                 return false
             }
         })
-        wm.addView(b,p); bubble=b; bubbleParams=p
+        wm.addView(container,p); bubble=container; bubbleParams=p
+        updatePrivacyIndicator()
+        scheduleAutoHide()
+    }
+
+    // --- Privacy Mode -------------------------------------------------
+
+    private fun privacyModeOn() = prefs.getBoolean("privacy_mode", false)
+    private fun autoHideOn() = prefs.getBoolean("privacy_autohide", false)
+    private fun autoHideDelayMs() = (prefs.getInt("privacy_autohide_delay", 15).coerceIn(5, 60)) * 1000L
+    private fun stopCaptureOn() = prefs.getBoolean("privacy_stop_capture", false)
+    private fun captureBlocked() = privacyModeOn() && stopCaptureOn()
+
+    private fun scheduleAutoHide() {
+        idleHandler.removeCallbacks(idleRunnable)
+        if (privacyModeOn() && autoHideOn() && panel == null) idleHandler.postDelayed(idleRunnable, autoHideDelayMs())
+    }
+
+    private fun cancelAutoHideFade() {
+        idleHandler.removeCallbacks(idleRunnable)
+        bubble?.alpha = 1f
+    }
+
+    // Quick Hide: fully hides bubble and panel. Only way back in is the
+    // "Tampilkan Lunyx" action on the persistent notification, so the user
+    // never loses access to the overlay even while it's hidden.
+    private fun quickHide() {
+        closePanel()
+        bubble?.visibility = View.GONE
+        idleHandler.removeCallbacks(idleRunnable)
+    }
+
+    private fun quickShow() {
+        bubble?.visibility = View.VISIBLE
+        bubble?.alpha = 1f
+        scheduleAutoHide()
+    }
+
+    // Privacy Indicator: green = floating active (normal), yellow = privacy
+    // mode on, red = screen capture currently running.
+    private fun updatePrivacyIndicator() {
+        val dot = indicatorDot ?: return
+        val color = when {
+            captureInProgress -> 0xFFE74C3C.toInt()
+            privacyModeOn() -> 0xFFF1C40F.toInt()
+            else -> 0xFF2ECC71.toInt()
+        }
+        dot.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
     }
 
     private fun showPanel(initialTab: String = "Tools") {
@@ -160,6 +256,7 @@ class FloatingService : Service() {
             x=dp(8); y=dp(70)
         }
         wm.addView(root,params); panel=root; panelParams=params
+        cancelAutoHideFade()
         render(initialTab,content)
     }
 
@@ -182,6 +279,7 @@ class FloatingService : Service() {
             "Draw" -> drawUi(frame)
             "Saved" -> savedUi(frame)
             "Bubble" -> bubbleUi(frame)
+            "Privasi" -> privacyUi(frame)
             else -> toolsUi(frame)
         }
     }
@@ -199,7 +297,7 @@ class FloatingService : Service() {
     private fun googleUi(frame: FrameLayout) {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(4), dp(4), dp(4)) }
         val query = EditText(this).apply {
-            hint = "Cari di Google atau ambil soal dari layar"; setSingleLine(true)
+            hint = "Cari di Google atau ambil soal dari layar"; singleLine = true
             setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt())
         }
         googleQueryInput = query
@@ -227,7 +325,7 @@ class FloatingService : Service() {
 
     private fun browserUi(frame:FrameLayout) {
         val box=column()
-        val address=EditText(this).apply { hint="Masukkan alamat atau kata kunci"; setSingleLine(true); setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt()); setText("https://www.google.com") }
+        val address=EditText(this).apply { hint="Masukkan alamat atau kata kunci"; singleLine=true; setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt()); setText("https://www.google.com") }
         browserAddressInput = address
         val controls=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
         val go=Button(this).apply { text="Buka"; setOnClickListener { val raw=address.text.toString().trim(); if(raw.isNotEmpty()) browserView?.loadUrl(if(raw.contains(".") && !raw.contains(" ")) if(raw.startsWith("http")) raw else "https://$raw" else "https://www.google.com/search?q="+Uri.encode(raw)) } }
@@ -501,13 +599,21 @@ class FloatingService : Service() {
     }
 
     private fun launchScreenCapture(target: String) {
+        if (captureBlocked()) {
+            Toast.makeText(this, "Mode privasi aktif — screen capture dinonaktifkan", Toast.LENGTH_LONG).show()
+            return
+        }
         closePanel()
         bubble?.visibility = View.INVISIBLE
+        captureInProgress = true
+        updatePrivacyIndicator()
         try {
             startActivity(Intent(this, ScreenCropActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra(ScreenCropActivity.EXTRA_TARGET, target))
         } catch (e: Exception) {
+            captureInProgress = false
+            updatePrivacyIndicator()
             bubble?.visibility = View.VISIBLE
             Toast.makeText(this, "Screen capture tidak dapat dibuka: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
         }
@@ -576,7 +682,56 @@ class FloatingService : Service() {
         frame.addView(ScrollView(this).apply{addView(box)})
     }
 
-    private fun updateBubble(){val old=bubble?:return;val p=bubbleParams?:return;val color=prefs.getInt("bubble_color",purple);val size=prefs.getInt("bubble_size",56).coerceIn(44,76);old.alpha=prefs.getInt("bubble_alpha",100).coerceIn(30,100)/100f;old.background=GradientDrawable().apply{shape=GradientDrawable.OVAL;setColor(color);setStroke(dp(2),white)};p.width=dp(size);p.height=dp(size);try{wm.updateViewLayout(old,p)}catch(_:Exception){}}
+    private fun updateBubble(){
+        val container=bubble?:return; val p=bubbleParams?:return
+        val circle=container.getChildAt(0) as? TextView ?: return
+        val color=prefs.getInt("bubble_color",purple); val size=prefs.getInt("bubble_size",56).coerceIn(44,76)
+        circle.alpha=prefs.getInt("bubble_alpha",100).coerceIn(30,100)/100f
+        circle.background=GradientDrawable().apply{shape=GradientDrawable.OVAL;setColor(color);setStroke(dp(2),white)}
+        circle.layoutParams=FrameLayout.LayoutParams(dp(size),dp(size))
+        p.width=dp(size);p.height=dp(size)
+        try{wm.updateViewLayout(container,p)}catch(_:Exception){}
+    }
+
+    private fun privacyUi(frame: FrameLayout) {
+        val box = column()
+        box.addView(label("MODE PRIVASI", 14f, white, true))
+        box.addView(label("Lindungi tampilan Lunyx dan kendalikan screen capture.", 12f, 0xFFB9BED2.toInt()))
+
+        fun switchRow(title: String, key: String, onChange: (Boolean) -> Unit) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            row.addView(label(title, 13f, white), LinearLayout.LayoutParams(0, dp(42), 1f))
+            row.addView(Switch(this).apply {
+                isChecked = prefs.getBoolean(key, false)
+                setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(key, checked).apply(); onChange(checked) }
+            })
+            box.addView(row)
+        }
+
+        switchRow("Aktifkan Mode Privasi", "privacy_mode") { updatePrivacyIndicator(); refreshNotification(); scheduleAutoHide() }
+        switchRow("Auto Hide saat tidak dipakai", "privacy_autohide") { if (it) scheduleAutoHide() else cancelAutoHideFade() }
+
+        box.addView(label("Durasi Auto Hide (detik)", 12f, 0xFFB9BED2.toInt()))
+        box.addView(SeekBar(this).apply {
+            max = 55
+            progress = (prefs.getInt("privacy_autohide_delay", 15) - 5).coerceIn(0, 55)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { prefs.edit().putInt("privacy_autohide_delay", p + 5).apply() }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        })
+
+        switchRow("Hentikan Screen Capture", "privacy_stop_capture") { updatePrivacyIndicator() }
+        switchRow("Sembunyikan Isi Notifikasi", "privacy_hide_notif") { refreshNotification() }
+
+        box.addView(label("INDIKATOR", 13f, white, true))
+        box.addView(label("Hijau = floating aktif  ·  Kuning = mode privasi aktif  ·  Merah = screen capture berjalan.", 12f, 0xFFB9BED2.toInt()))
+
+        box.addView(Button(this).apply { text = "Quick Hide Sekarang"; setOnClickListener { quickHide() } })
+        box.addView(label("Tahan bubble ±0.5 detik untuk Quick Hide, atau ketuk \"Tampilkan Lunyx\" di notifikasi untuk menampilkan kembali.", 11f, 0xFFB9BED2.toInt()))
+        frame.addView(ScrollView(this).apply { addView(box) })
+    }
 
     private fun rememberHistory(url:String,title:String){if(url.isBlank()||url=="about:blank")return;val list=readList("history").toMutableList();list.removeAll{try{JSONObject(it).optString("url")==url}catch(_:Exception){false}};list.add(JSONObject().put("url",url).put("title",title).put("time",System.currentTimeMillis()).toString());prefs.edit().putString("history",JSONArray(list.takeLast(100)).toString()).apply()}
     private fun saveBookmark(url:String,title:String){val list=readList("bookmarks").toMutableList();if(list.none{try{JSONObject(it).optString("url")==url}catch(_:Exception){false}})list.add(JSONObject().put("url",url).put("title",title).toString());prefs.edit().putString("bookmarks",JSONArray(list).toString()).apply()}
@@ -610,10 +765,12 @@ class FloatingService : Service() {
         browserView?.stopLoading(); browserView?.destroy(); browserView=null; drawingView=null
         googleQueryInput=null; browserAddressInput=null; aiPromptInput=null; aiSendButton=null; translateInput=null; translateRunButton=null
         panel?.let{try{wm.removeView(it)}catch(_:Exception){}}; panel=null; panelParams=null
+        scheduleAutoHide()
     }
     override fun onStartCommand(intent:Intent?,flags:Int,startId:Int)=START_STICKY
     override fun onDestroy(){
         try { unregisterReceiver(screenResultReceiver) } catch (_: Exception) { }
+        idleHandler.removeCallbacksAndMessages(null)
         closePanel(); bubble?.let{try{wm.removeView(it)}catch(_:Exception){}}; bubble=null; worker.shutdownNow(); super.onDestroy()
     }
     override fun onBind(intent:Intent?):IBinder?=null
