@@ -34,6 +34,29 @@ class FloatingService : Service() {
     private var panel: View? = null
     private var browserView: WebView? = null
     private var drawingView: DrawCanvasView? = null
+    private var panelParams: WindowManager.LayoutParams? = null
+    private var googleQueryInput: EditText? = null
+    private var browserAddressInput: EditText? = null
+    private var aiPromptInput: EditText? = null
+    private var aiSendButton: Button? = null
+    private var translateInput: EditText? = null
+    private var translateRunButton: Button? = null
+    private val screenResultReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ScreenCropActivity.ACTION_OCR_RESULT -> {
+                    val target = intent.getStringExtra(ScreenCropActivity.EXTRA_TARGET) ?: "Google"
+                    val text = intent.getStringExtra(ScreenCropActivity.EXTRA_OCR_TEXT).orEmpty()
+                    bubble?.visibility = View.VISIBLE
+                    if (text.isNotBlank()) {
+                        showPanel(target)
+                        panel?.postDelayed({ applyScreenText(target, text) }, 180L)
+                    }
+                }
+                ScreenCropActivity.ACTION_CAPTURE_CANCELLED -> bubble?.visibility = View.VISIBLE
+            }
+        }
+    }
     private val worker = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("lunyx_local", MODE_PRIVATE) }
     private val purple = Color.rgb(124, 92, 255)
@@ -49,6 +72,11 @@ class FloatingService : Service() {
             Notification.Builder(this, "lunyx_float").setContentTitle("Lunyx Floating aktif").setContentText("Ketuk bubble untuk membuka tools").setSmallIcon(android.R.drawable.ic_menu_view).build()
         else Notification.Builder(this).setContentTitle("Lunyx Floating aktif").setSmallIcon(android.R.drawable.ic_menu_view).build()
         startForeground(71, notification)
+        val filter = IntentFilter().apply {
+            addAction(ScreenCropActivity.ACTION_OCR_RESULT)
+            addAction(ScreenCropActivity.ACTION_CAPTURE_CANCELLED)
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenResultReceiver, filter, Context.RECEIVER_NOT_EXPORTED) else registerReceiver(screenResultReceiver, filter)
         showBubble()
     }
 
@@ -96,11 +124,13 @@ class FloatingService : Service() {
         wm.addView(b,p); bubble=b; bubbleParams=p
     }
 
-    private fun showPanel() {
+    private fun showPanel(initialTab: String = "Tools") {
         if (panel != null) return
         val root = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(11),dp(8),dp(11),dp(10)); background=rounded(bg,dp(18)); elevation=dp(16).toFloat() }
         val head = LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
-        head.addView(label("LUNYX FLOATING",16f,white,true),LinearLayout.LayoutParams(0,dp(42),1f))
+        val dragTitle = label("LUNYX FLOATING  ·  DRAG", 13f, white, true)
+        dragTitle.setOnTouchListener(panelDragTouch())
+        head.addView(dragTitle,LinearLayout.LayoutParams(0,dp(42),1f))
         head.addView(Button(this).apply { text="×"; textSize=20f; setTextColor(white); setBackgroundColor(Color.TRANSPARENT); setOnClickListener { closePanel() } },LinearLayout.LayoutParams(dp(42),dp(42)))
         root.addView(head)
         val content=FrameLayout(this)
@@ -114,6 +144,12 @@ class FloatingService : Service() {
             },LinearLayout.LayoutParams(dp(76),dp(40)))
         }
         root.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled=false; addView(tabsRow) })
+        val resizeBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+        resizeBar.addView(label("TARIK ↘ UNTUK UBAH UKURAN", 10f, 0xFFB9BED2.toInt()).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setOnTouchListener(panelResizeTouch())
+        }, LinearLayout.LayoutParams(-1, dp(30)))
+        root.addView(resizeBar)
         val screenWidth = resources.displayMetrics.widthPixels
         val screenHeight = resources.displayMetrics.heightPixels
         val panelWidth = minOf(dp(380), screenWidth - dp(16)).coerceAtLeast(dp(280))
@@ -123,8 +159,8 @@ class FloatingService : Service() {
             softInputMode=WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
             x=dp(8); y=dp(70)
         }
-        wm.addView(root,params); panel=root
-        render("Tools",content)
+        wm.addView(root,params); panel=root; panelParams=params
+        render(initialTab,content)
     }
 
     private fun render(which:String, frame:FrameLayout) {
@@ -136,7 +172,7 @@ class FloatingService : Service() {
         drawingView=null
         frame.removeAllViews()
         when(which) {
-            "Google" -> web(frame,"https://www.google.com/search?igu=1")
+            "Google" -> googleUi(frame)
             "AI" -> aiAssistantUi(frame)
             "Translate" -> translateUi(frame)
             "Offline" -> offlineUi(frame)
@@ -160,15 +196,46 @@ class FloatingService : Service() {
         browserView=wv; frame.addView(wv,FrameLayout.LayoutParams(-1,-1))
     }
 
+    private fun googleUi(frame: FrameLayout) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(4), dp(4), dp(4)) }
+        val query = EditText(this).apply {
+            hint = "Cari di Google atau ambil soal dari layar"; singleLine = true
+            setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt())
+        }
+        googleQueryInput = query
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        actions.addView(Button(this).apply { text = "Cari"; setOnClickListener { performGoogleSearch(query.text.toString()) } }, LinearLayout.LayoutParams(0, dp(42), 1f))
+        actions.addView(Button(this).apply { text = "Crop layar"; textSize = 10f; setOnClickListener { launchScreenCapture("Google") } }, LinearLayout.LayoutParams(0, dp(42), 1f))
+        box.addView(query); box.addView(actions)
+        val web = WebView(this).apply {
+            setBackgroundColor(Color.WHITE); settings.javaScriptEnabled = true; settings.domStorageEnabled = true
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) { rememberHistory(url, view.title ?: url) }
+            }
+            loadUrl("https://www.google.com")
+        }
+        browserView = web
+        box.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+        frame.addView(box)
+    }
+
+    private fun performGoogleSearch(query: String) {
+        val q = query.trim()
+        if (q.isBlank()) return
+        browserView?.loadUrl("https://www.google.com/search?q=" + Uri.encode(q))
+    }
+
     private fun browserUi(frame:FrameLayout) {
         val box=column()
-        val address=EditText(this).apply { hint="Masukkan alamat atau kata kunci"; setSingleLine(true); setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt()); setText("https://www.google.com") }
+        val address=EditText(this).apply { hint="Masukkan alamat atau kata kunci"; singleLine=true; setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt()); setText("https://www.google.com") }
+        browserAddressInput = address
         val controls=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
         val go=Button(this).apply { text="Buka"; setOnClickListener { val raw=address.text.toString().trim(); if(raw.isNotEmpty()) browserView?.loadUrl(if(raw.contains(".") && !raw.contains(" ")) if(raw.startsWith("http")) raw else "https://$raw" else "https://www.google.com/search?q="+Uri.encode(raw)) } }
         val back=Button(this).apply { text="‹"; setOnClickListener { if(browserView?.canGoBack()==true) browserView?.goBack() } }
         val forward=Button(this).apply { text="›"; setOnClickListener { if(browserView?.canGoForward()==true) browserView?.goForward() } }
         val mark=Button(this).apply { text="★"; setOnClickListener { browserView?.url?.let { saveBookmark(it,browserView?.title ?: it); Toast.makeText(this@FloatingService,"Bookmark disimpan",Toast.LENGTH_SHORT).show() } } }
-        listOf(go,back,forward,mark).forEach { controls.addView(it,LinearLayout.LayoutParams(0,dp(42),1f)) }
+        val crop=Button(this).apply { text="Crop"; textSize=10f; setOnClickListener { launchScreenCapture("Browser") } }
+        listOf(go,back,forward,mark,crop).forEach { controls.addView(it,LinearLayout.LayoutParams(0,dp(42),1f)) }
         box.addView(address); box.addView(controls)
         val wv=WebView(this).apply { setBackgroundColor(Color.WHITE); settings.javaScriptEnabled=true; settings.domStorageEnabled=true; webViewClient=object:WebViewClient(){ override fun onPageFinished(view:WebView,url:String){ address.setText(url); rememberHistory(url,view.title ?: url) } }; loadUrl("https://www.google.com") }
         browserView=wv
@@ -180,6 +247,7 @@ class FloatingService : Service() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6)) }
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         header.addView(label("LUNYX AI ASSISTANT", 14f, white, true), LinearLayout.LayoutParams(0, dp(42), 1f))
+        header.addView(Button(this).apply { text = "Crop layar"; textSize = 10f; setOnClickListener { launchScreenCapture("AI") } })
         header.addView(Button(this).apply { text = "Pengaturan"; textSize = 10f; setOnClickListener { showAiSettings() } })
         root.addView(header)
         val model = prefs.getString("ai_model", "gpt-4o-mini") ?: "gpt-4o-mini"
@@ -195,9 +263,10 @@ class FloatingService : Service() {
             hint = "Tulis pesan untuk Lunyx AI…"; setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt())
             minLines = 2; maxLines = 4; gravity = Gravity.TOP
         }
+        aiPromptInput = input
         root.addView(input)
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        actions.addView(Button(this).apply {
+        val sendButton = Button(this).apply {
             text = "Kirim"; setOnClickListener {
                 val prompt = input.text.toString().trim()
                 if (prompt.isEmpty()) return@setOnClickListener
@@ -231,7 +300,9 @@ class FloatingService : Service() {
                     }
                 }
             }
-        }, LinearLayout.LayoutParams(0, dp(46), 1f))
+        }
+        aiSendButton = sendButton
+        actions.addView(sendButton, LinearLayout.LayoutParams(0, dp(46), 1f))
         actions.addView(Button(this).apply {
             text = "Hapus Chat"; setOnClickListener {
                 prefs.edit().remove("ai_messages").apply()
@@ -332,17 +403,24 @@ class FloatingService : Service() {
     }
 
     private fun translateUi(frame:FrameLayout) {
-        val box=column(); val langs=listOf("id" to "Indonesia","en" to "English","ja" to "Japanese","ko" to "Korean","zh" to "Chinese","es" to "Spanish","fr" to "French","de" to "German")
+        val box=column()
+        val captureRow=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
+        captureRow.addView(label("AUTO TRANSLATE",14f,white,true),LinearLayout.LayoutParams(0,dp(42),1f))
+        captureRow.addView(Button(this).apply { text="Crop layar"; textSize=10f; setOnClickListener { launchScreenCapture("Translate") } })
+        box.addView(captureRow)
+        val langs=listOf("id" to "Indonesia","en" to "English","ja" to "Japanese","ko" to "Korean","zh" to "Chinese","es" to "Spanish","fr" to "French","de" to "German")
         val src=Spinner(this); val dst=Spinner(this); val adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,langs.map{it.second})
         src.adapter=adapter; dst.adapter=adapter; src.setSelection(0); dst.setSelection(1)
         val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}; row.addView(src,LinearLayout.LayoutParams(0,dp(48),1f)); row.addView(dst,LinearLayout.LayoutParams(0,dp(48),1f)); box.addView(row)
-        val input=EditText(this).apply{hint="Teks yang ingin diterjemahkan";minLines=3;gravity=Gravity.TOP;setTextColor(white);setHintTextColor(0xFF9CA3B8.toInt())}; box.addView(input,LinearLayout.LayoutParams(-1,dp(110)))
+        val input=EditText(this).apply{hint="Teks yang ingin diterjemahkan";minLines=3;gravity=Gravity.TOP;setTextColor(white);setHintTextColor(0xFF9CA3B8.toInt())}; translateInput=input; box.addView(input,LinearLayout.LayoutParams(-1,dp(110)))
         val output=TextView(this).apply{text="Hasil terjemahan";setTextColor(white);setPadding(dp(8),dp(12),dp(8),dp(12));minHeight=dp(90)}; box.addView(output)
-        box.addView(Button(this).apply{text="Terjemahkan (Internet)";setOnClickListener{
+        val translateButton = Button(this).apply{text="Terjemahkan (Internet)";setOnClickListener{
             val text=input.text.toString().trim(); if(text.isEmpty())return@setOnClickListener
             output.text="Menerjemahkan…"; val s=langs[src.selectedItemPosition].first; val t=langs[dst.selectedItemPosition].first
             worker.execute { try { val q=URLEncoder.encode(text,"UTF-8"); val conn=URL("https://api.mymemory.translated.net/get?q=$q&langpair=$s|$t").openConnection() as HttpURLConnection; conn.connectTimeout=10000;conn.readTimeout=15000; val data=org.json.JSONObject(conn.inputStream.bufferedReader().use{it.readText()}); val result=data.optJSONObject("responseData")?.optString("translatedText") ?: "Terjemahan tidak tersedia"; runOnUi{output.text=result};conn.disconnect() } catch(_:Exception){runOnUi{output.text="Tidak ada koneksi atau layanan tidak tersedia."}} }
-        }})
+        }}
+        translateRunButton = translateButton
+        box.addView(translateButton)
         frame.addView(ScrollView(this).apply{addView(box)})
     }
 
@@ -422,6 +500,70 @@ class FloatingService : Service() {
         frame.addView(ScrollView(this).apply{addView(box)})
     }
 
+    private fun launchScreenCapture(target: String) {
+        closePanel()
+        bubble?.visibility = View.INVISIBLE
+        try {
+            startActivity(Intent(this, ScreenCropActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(ScreenCropActivity.EXTRA_TARGET, target))
+        } catch (e: Exception) {
+            bubble?.visibility = View.VISIBLE
+            Toast.makeText(this, "Screen capture tidak dapat dibuka: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun applyScreenText(target: String, text: String) {
+        when (target) {
+            "Google" -> { googleQueryInput?.setText(text); performGoogleSearch(text) }
+            "Browser" -> {
+                browserAddressInput?.setText(text)
+                browserView?.loadUrl("https://www.google.com/search?q=" + Uri.encode(text))
+            }
+            "AI" -> { aiPromptInput?.setText(text); aiSendButton?.performClick() }
+            "Translate" -> { translateInput?.setText(text); translateRunButton?.performClick() }
+        }
+    }
+
+    private fun panelDragTouch() = View.OnTouchListener { view, event ->
+        val params = panelParams ?: return@OnTouchListener false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { dragLastX = event.rawX; dragLastY = event.rawY; true }
+            MotionEvent.ACTION_MOVE -> {
+                params.x += (event.rawX - dragLastX).toInt(); params.y += (event.rawY - dragLastY).toInt()
+                dragLastX = event.rawX; dragLastY = event.rawY
+                clampPanel(params); try { panel?.let { wm.updateViewLayout(it, params) } } catch (_: Exception) { }
+                true
+            }
+            else -> true
+        }
+    }
+
+    private fun panelResizeTouch() = View.OnTouchListener { _, event ->
+        val params = panelParams ?: return@OnTouchListener false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { resizeLastX = event.rawX; resizeLastY = event.rawY; true }
+            MotionEvent.ACTION_MOVE -> {
+                params.width = (params.width + event.rawX - resizeLastX).toInt().coerceIn(dp(260), resources.displayMetrics.widthPixels - dp(12))
+                params.height = (params.height + event.rawY - resizeLastY).toInt().coerceIn(dp(320), resources.displayMetrics.heightPixels - dp(60))
+                resizeLastX = event.rawX; resizeLastY = event.rawY
+                clampPanel(params); try { panel?.let { wm.updateViewLayout(it, params) } } catch (_: Exception) { }
+                true
+            }
+            else -> true
+        }
+    }
+
+    private var dragLastX = 0f
+    private var dragLastY = 0f
+    private var resizeLastX = 0f
+    private var resizeLastY = 0f
+
+    private fun clampPanel(params: WindowManager.LayoutParams) {
+        params.x = params.x.coerceIn(0, (resources.displayMetrics.widthPixels - params.width).coerceAtLeast(0))
+        params.y = params.y.coerceIn(0, (resources.displayMetrics.heightPixels - params.height).coerceAtLeast(0))
+    }
+
     private fun bubbleUi(frame:FrameLayout) {
         val box=column();box.addView(label("PENGATURAN BUBBLE",14f,white,true))
         box.addView(label("Warna",12f,0xFFB9BED2.toInt()))
@@ -464,8 +606,15 @@ class FloatingService : Service() {
     private fun rounded(color:Int,radius:Int)=GradientDrawable().apply{setColor(color);cornerRadius=radius.toFloat();setStroke(dp(1),0xFF343B59.toInt())}
     private fun dp(v:Int)=(v*resources.displayMetrics.density).toInt()
     private fun runOnUi(action:()->Unit){android.os.Handler(mainLooper).post(action)}
-    private fun closePanel(){browserView?.stopLoading();browserView?.destroy();browserView=null;drawingView=null;panel?.let{try{wm.removeView(it)}catch(_:Exception){}};panel=null}
+    private fun closePanel(){
+        browserView?.stopLoading(); browserView?.destroy(); browserView=null; drawingView=null
+        googleQueryInput=null; browserAddressInput=null; aiPromptInput=null; aiSendButton=null; translateInput=null; translateRunButton=null
+        panel?.let{try{wm.removeView(it)}catch(_:Exception){}}; panel=null; panelParams=null
+    }
     override fun onStartCommand(intent:Intent?,flags:Int,startId:Int)=START_STICKY
-    override fun onDestroy(){closePanel();bubble?.let{try{wm.removeView(it)}catch(_:Exception){}};bubble=null;worker.shutdownNow();super.onDestroy()}
+    override fun onDestroy(){
+        try { unregisterReceiver(screenResultReceiver) } catch (_: Exception) { }
+        closePanel(); bubble?.let{try{wm.removeView(it)}catch(_:Exception){}}; bubble=null; worker.shutdownNow(); super.onDestroy()
+    }
     override fun onBind(intent:Intent?):IBinder?=null
 }
