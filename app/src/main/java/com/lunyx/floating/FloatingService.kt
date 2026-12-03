@@ -297,7 +297,7 @@ class FloatingService : Service() {
     private fun googleUi(frame: FrameLayout) {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(4), dp(4), dp(4)) }
         val query = EditText(this).apply {
-            hint = "Cari di Google atau ambil soal dari layar"; singleLine = true
+            hint = "Cari di Google atau ambil soal dari layar"; setSingleLine(true)
             setTextColor(white); setHintTextColor(0xFF9CA3B8.toInt())
         }
         googleQueryInput = query
